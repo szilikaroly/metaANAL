@@ -171,8 +171,9 @@ def rebuild(project_dir):
     return _run(["rebuild", project_dir])
 
 
-def show_text(project_dir, review_id, parts=("methods", "results", "tables")):
-    return _run(["show-text", project_dir, "--review=%s" % review_id, "--part=%s" % ",".join(parts)])
+def show_text(project_dir, review_id, parts=("methods", "results", "tables"), pdf=None):
+    return _run(["show-text", project_dir, "--review=%s" % review_id, "--part=%s" % ",".join(parts)] +
+                (["--pdf=%s" % pdf] if pdf else []))
 
 
 __all__ = ["init", "sources_status", "run_step", "decide", "status", "verify", "rebuild", "show_text",

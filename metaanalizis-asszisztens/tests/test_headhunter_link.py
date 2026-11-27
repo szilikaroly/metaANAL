@@ -33,7 +33,7 @@ import unittest
 from _helpers import ROOT
 from ma_gui import schema_lite
 from metaelemzes import prisma as engine_prisma
-from metaelemzes.headhunter import dedup, resolve, overlap, eligibility, net
+from metaelemzes.headhunter import dedup, resolve, overlap, eligibility, net, crossref
 
 CONTRACTS = os.path.join(ROOT, "metaelemzes", "headhunter", "contracts")
 CDIR = os.path.join(ROOT, "tests", "reference", "headhunter", "cassettes")
@@ -284,6 +284,30 @@ class TestNormalizeAndRules(unittest.TestCase):
                          dedup.classify_l2({"title_sim": None, "first_author_match": True, "year_diff": 0}))
         self.assertEqual(1.0, dedup.l2_score({"title_sim": 1.0, "journal_match": True, "year_diff": 0}))
         self.assertEqual(0.0, dedup.l2_score({"title_sim": 0.1, "year_diff": 5}))
+
+    def test_compare_bib_issn_list_from_crossref(self):
+        """Regresszió: a Crossref ``ISSN`` tömböt ad (nyomtatott + elektronikus), a PubMed/OpenAlex/Scopus egy
+        szöveget — a ``compare_bib`` mindkét alakot kezeli (korábban ``TypeError: unhashable type: 'list'``-tel
+        omlott össze a ``resolve`` → ``link`` lépés). Több ISSN esetén a közös elem számít."""
+        cr = crossref.work_record({"DOI": "10.5555/syn.cr", "title": ["T"], "ISSN": ["0000-0001", "0000-0002"]})
+        self.assertEqual(["0000-0001", "0000-0002"], cr["issn"])
+        base = {"title": "Soy isoflavones and CRP in women", "first_author": "Kovacs A", "year": 2015}
+        a = dict(base, journal="J Synth Med", issn=cr["issn"])
+        # lista vs szöveg (PubMed issn / essn), lista vs lista, tuple; a folyóiratnév szándékosan eltér
+        for other in ({"issn": "0000-0002"}, {"issn": "0000-0009", "essn": "0000-0001"},
+                      {"issn": ["0000-0009", "0000-0001"]}, {"issn": ("0000-0001",)}):
+            self.assertIs(True, dedup.compare_bib(a, dict(base, journal="Other", **other))["journal_match"], other)
+        # nincs közös ISSN → a folyóiratnév dönt (a meglévő szabály változatlan)
+        b = dict(base, journal="Other", issn=["0000-0008", "0000-0009"])
+        self.assertIs(False, dedup.compare_bib(a, b)["journal_match"])
+        self.assertIs(True, dedup.compare_bib(a, dict(b, journal="J Synth Med"))["journal_match"])
+        # üres lista = nincs ISSN → névalapú egyezés, mint eddig
+        self.assertIs(True, dedup.compare_bib(dict(a, issn=[]), dict(base, journal="J Synth Med"))["journal_match"])
+        # a szöveges ISSN-ek viselkedése változatlan
+        self.assertIs(True, dedup.compare_bib(dict(base, issn="0000-0001"),
+                                              dict(base, essn="0000-0001"))["journal_match"])
+        self.assertIs(False, dedup.compare_bib(dict(base, issn="0000-0001", journal="A"),
+                                               dict(base, issn="0000-0002", journal="B"))["journal_match"])
 
     def test_rec_id_forms_and_trust(self):
         self.assertEqual("rec-pmid-23391465", dedup.rec_id_for({"pmid": api("23391465"), "doi": api("10.1/x")}))
@@ -945,6 +969,64 @@ class TestResolve(unittest.TestCase):
             self.assertEqual([x["proposal_id"] for x in doc["proposals"]], [x["proposal_id"] for x in doc2["proposals"]])
             self.assertEqual(dedup.dump_json(doc), dedup.dump_json(doc2))
             self.assertFalse(any(c[0] == "esummary" and "99000101" in c[1] for c in cl["pubmed"].calls[calls_before:]))
+        finally:
+            p.cleanup()
+
+    def test_run_resolve_crossref_issn_list(self):
+        """Regresszió (L4 → L5): a Crossref-rekord ``issn`` mezője lista (``ISSN`` tömb); a feloldás utáni relink
+        (``dedup.link`` → ``compare_bib``) korábban ``TypeError: unhashable type: 'list'``-tel, 1-es kilépési kóddal
+        omlott össze. Most a PubMed-rekord szöveges ISSN-jével közös elem → ``journal_match``; a második futás a
+        lemezről visszaolvasott ``studies.json``-nal is lefut, determinisztikusan."""
+
+        class FakeCrossref(object):
+            def __init__(self, works):
+                self.works = dict(works)
+                self.calls = []
+
+            def work(self, doi):
+                self.calls.append(("work", doi))
+                m = self.works.get(doi)
+                return crossref.work_record(m) if m else None
+
+            def search_bibliographic(self, text, rows=5):
+                self.calls.append(("search", text))
+                return [crossref.work_record(m) for _, m in sorted(self.works.items())][:rows]
+
+        title = "Soy isoflavones and CRP in postmenopausal women"
+        revs = [mk_review("rv-pmid-90000201", 2019, [
+                    mk_cand("c0001", "Kovacs A. %s. J Synth Med 2015." % title, title=title, first_author="Kovacs A",
+                            year=2015, journal="J Synth Med", ids={"pmid": idv("99000201")}, label="Kovacs 2015")]),
+                mk_review("rv-pmid-90000202", 2021, [
+                    mk_cand("c0001", "Kovacs A. %s. J Synth Med Online 2015." % title, title=title,
+                            first_author="Kovacs A", year=2015, ids={"doi": idv("10.5555/syn.cr2")},
+                            label="Kovacs 2015b")])]
+        pm_rec = summary("99000201", title + ".", "Kovacs A", 2015, doi="10.5555/syn.201")
+        pm_rec["issn"] = "0000-0002"
+        cr = FakeCrossref({"10.5555/syn.cr2": {
+            "DOI": "10.5555/syn.cr2", "title": [title], "author": [{"family": "Kovacs", "given": "Anna"}],
+            "issued": {"date-parts": [[2015]]}, "container-title": ["J Synth Med Online"], "type": "journal-article",
+            "ISSN": ["0000-0001", "0000-0002"]}})
+        cl = {"pubmed": FakePubMed(records=[pm_rec]), "europepmc": FakeEPMC(), "ctgov": FakeCtgov(), "crossref": cr}
+        p = TmpProject()
+        try:
+            p.write_reviews(revs)
+            out = resolve.run_resolve(p.dir, clients=cl, now=AT)
+            self.assertTrue(out["ok"])
+            doc = p.studies()
+            assert_valid(self, doc, "studies")
+            cr_id = "rec-doi-" + dedup._sha1_10("10.5555/syn.cr2")
+            by = dict((r["rec_id"], r) for r in doc["records"])
+            self.assertEqual(("crossref-title", "crossref", ["0000-0001", "0000-0002"]),
+                             (by[cr_id]["resolution"]["method"], by[cr_id]["ids"]["doi"]["source"],
+                              by[cr_id]["bib"]["issn"]))
+            self.assertEqual("0000-0002", by["rec-pmid-99000201"]["bib"]["issn"])
+            l2 = [x for x in doc["proposals"] if x["rule"].startswith("L2-")]
+            self.assertEqual([sorted(["rec-pmid-99000201", cr_id])], [x["items"] for x in l2])
+            self.assertIs(True, l2[0]["features"]["journal_match"])
+            # második futás: a lemezről visszaolvasott (JSON-listás) ISSN-nel is lefut, ugyanazt adja
+            out2 = resolve.run_resolve(p.dir, clients=cl, now=AT)
+            self.assertTrue(out2["ok"])
+            self.assertEqual(dedup.dump_json(doc), dedup.dump_json(p.studies()))
         finally:
             p.cleanup()
 

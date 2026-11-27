@@ -441,18 +441,20 @@ def cmd_show_text(a):
     from . import extract as X
     S.load_state(a.project)
     parts = _split_ids(a.part) or list(X.SHOW_TEXT_PARTS)
-    res = _extract_call(X.show_text, a.project, a.review, parts=parts, max_chars=a.max_chars, offline=a.offline)
-    return _env(True, res, nxt="agent-classify import %s --review %s --file %s" % (
-        a.project, a.review, S.rel(a.project, X.agent_file_path(a.project, a.review))))
+    res = _extract_call(X.show_text, a.project, a.review, parts=parts, max_chars=a.max_chars, offline=a.offline,
+                        pdf=a.pdf)
+    return _env(True, res, nxt="agent-classify import %s --review %s --file %s%s" % (
+        a.project, a.review, S.rel(a.project, X.agent_file_path(a.project, a.review)),
+        (" --pdf %s" % a.pdf) if a.pdf else ""))
 
 
 def cmd_agent_classify(a):
     from . import extract as X
     S.load_state(a.project)
     if a.action != "import":
-        raise UsageError("Használat: agent-classify import <projekt> --review rv-… --file <json>.")
+        raise UsageError("Használat: agent-classify import <projekt> --review rv-… --file <json> [--pdf <fájl>].")
     fp = a.file or X.agent_file_path(a.project, a.review)
-    res = _extract_call(X.import_agent_classification, a.project, a.review, fp, offline=a.offline)
+    res = _extract_call(X.import_agent_classification, a.project, a.review, fp, offline=a.offline, pdf=a.pdf)
     return _env(True, dict((k, v) for k, v in res.items() if k not in ("warnings", "pending", "exit_code", "next")),
                 res.get("warnings"), pending=res.get("pending"), nxt=res.get("next"), exit_code=res["exit_code"])
 
@@ -1412,6 +1414,8 @@ def build_parser(parser_class=None, prog=None):
     sp.add_argument("--part", default="methods,results,tables",
                     help="részek: abstract,introduction,methods,results,discussion,tables,references")
     sp.add_argument("--max-chars", dest="max_chars", type=int, default=None, help="legfeljebb ennyi karakter")
+    sp.add_argument("--pdf", help="saját PDF-es áttekintésnél ugyanaz a PDF, mint az extract --pdf-nél (a hash-nek "
+                                  "egyeznie kell); ilyenkor a teljes szöveg oldalanként, a --part nem érvényes")
 
     sp = add("agent-classify", cmd_agent_classify, "ágens-osztályozás ellenőrzött beolvasása (szó szerinti idézet, "
                                                    "azonosító nélkül; H004)", project=False)
@@ -1419,6 +1423,8 @@ def build_parser(parser_class=None, prog=None):
     sp.add_argument("project", help="a projektmappa")
     sp.add_argument("--review", required=True, help="rv-…")
     sp.add_argument("--file", help="agent_classification/<rv-…>.json (alap)")
+    sp.add_argument("--pdf", help="saját PDF-es áttekintésnél ugyanaz a PDF, mint az extract --pdf-nél (a hash-nek "
+                                  "egyeznie kell)")
 
     sp = add("proposals", cmd_proposals, "duplikátum-, feloldási és ütközés-javaslatok (EP3)")
     sp.add_argument("--status", help="pending (alap) | accepted | rejected | all")
@@ -1740,4 +1746,9 @@ def _redact_out(text):
 
 
 if __name__ == "__main__":
+    for _stream in (sys.stdout, sys.stderr):  # Windows-on cp125x helyett UTF-8 (a --json kimenet is), mint a ma.py
+        try:
+            _stream.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError):
+            pass
     sys.exit(main())

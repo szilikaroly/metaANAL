@@ -874,6 +874,63 @@ class TestAgentImport(unittest.TestCase):
         self.assertEqual((c["cited_as"]["first_author"], c["cited_as"]["year"], c["ids"]), ("Smith", 2010, {}))
         self.assertEqual(res["evidence"][0]["locator"], {"container": "user-pdf:ab12", "page": "4"})
 
+    def test_plain_text_cand_hint_updates_existing_candidate(self):
+        """Saját PDF: a ``cand_hint`` a meglévő (API-irodalomjegyzékből jött) jelöltre illeszt, mint JATS-nál a
+        ``ref_key`` — nem keletkezik második jelölt ugyanarra a hivatkozásra (EP2-duplikátum)."""
+        rid = "rv-pmid-6"
+        recs = [{"source": "MED", "id": "11111111", "authorString": "Alpha A, Beta B.", "title": "A trial of home care.",
+                 "journalAbbreviation": "J Test", "pubYear": "2001"},
+                {"source": "MED", "id": "22222222", "authorString": "Gamma G, Delta D.",
+                 "title": "Early discharge study.", "journalAbbreviation": "J Test", "pubYear": "2003"}]
+        base = I.merge_into_review(skeleton(rid), I.candidates_from_reference_records(rid, recs, "europepmc", at=AT))
+        self.assertEqual([c["role_in_review"] for c in base["candidates"]], ["unknown", "unknown"])
+        text = [(2, "Results\n\nTwo trials met the inclusion criteria (refs 1, 2).\n\nReferences\n\n"
+                    "1. Alpha A, Beta B. A trial of home care. J Test. 2001\n\n"
+                    "2. Gamma G, Delta D. Early discharge study. J Test. 2003")]
+        q = "Two trials met the inclusion criteria (refs 1, 2)."
+        items = [{"cand_hint": "c0001", "role": "included", "cited_as": "1. Alpha A, Beta B. A trial of home care.",
+                  "quote": q, "locator": {"page": 2, "label": "ref 1"}},
+                 {"cand_hint": "c0009", "role": "included", "cited_as": "Gamma G, Delta D.", "quote": q},
+                 {"cand_hint": "c0002", "role": "included", "cited_as": "Alpha A, Beta B. A trial of home care. "
+                                                                         "J Test. 2001", "quote": q},
+                 {"cand_hint": "c0001", "role": "included", "cited_as": "Invented X. Not in the text.", "quote": q}]
+        res = I.candidates_from_agent_classification(text, self.agent_doc(items, rid), rid, at=AT,
+                                                     container="user-pdf:ab12", existing=base["candidates"])
+        self.assertEqual([(x["index"], x["code"]) for x in res["rejected"]],
+                         [(1, "unknown_cand_hint"), (2, "cand_hint_mismatch"), (3, "H004")])
+        self.assertEqual(res["rejected"][0]["cand_hint"], "c0009")
+        self.assertEqual([c["extract_key"] for c in res["candidates"]], [base["candidates"][0]["extract_key"]])
+        rv = I.merge_into_review(base, res)
+        self.assertEqual(len(rv["candidates"]), 2)  # nincs új 'agent:' jelölt
+        c1, c2 = rv["candidates"]
+        self.assertEqual((c1["cand_id"], c1["role_in_review"], c1["status"]), ("c0001", "included", "proposed"))
+        self.assertIn("agent_classified", c1["review_reasons"])
+        self.assertNotIn("role_unknown", c1["review_reasons"])
+        self.assertEqual(c1["ids"]["pmid"]["value"], "11111111")  # az API-azonosító megmarad, az ágenstől nincs
+        ev = [e for e in rv["evidence"] if e["evidence_id"] in c1["evidence_ids"] and e["strategy"] == "reflist_agent"]
+        self.assertEqual((ev[0]["quote"], ev[0]["locator"]["container"], ev[0]["locator"]["page"]),
+                         (q, "user-pdf:ab12", "2"))
+        self.assertEqual(c2["role_in_review"], "unknown")
+        self.assertEqual(I.merge_into_review(rv, res), rv)  # idempotens
+        # meglévő jelöltek nélkül a cand_hint nem illeszthető (nem lesz belőle csendben új jelölt)
+        res0 = I.candidates_from_agent_classification(text, self.agent_doc(items[:1], rid), rid, at=AT)
+        self.assertEqual([x["code"] for x in res0["rejected"]], ["unknown_cand_hint"])
+        # csak pozitív ellentmondás utasít el (élő próba, HaH 2026-11-27: a PDF elírása és a 'Melin AL.' alak)
+        old = lambda fa, y: {"cited_as": {"first_author": fa, "year": y}}  # noqa: E731
+        self.assertIsNone(I._hint_contradiction("24. Bautz-Holtert E, Sveen U, Rygh J, et al. Early supported",
+                                                old("Bautz-Holter", 2002)))
+        self.assertIsNone(I._hint_contradiction("54. Melin AL. A randomized trial of multidisciplinary",
+                                                old("Melin", 1995)))
+        self.assertIsNone(I._hint_contradiction("Alpha A, Beta B. A trial. J Test. 2002", old("Alpha", 2001)))
+        self.assertIsNone(I._hint_contradiction("Ricauda NA, Tibaldi V, Leff B, Scarafiotti C, Marinello R,",
+                                                old("Aimonino Ricauda", 2008)))
+        self.assertIsNone(I._hint_contradiction("British Thoracic Society. BTS guidelines for the management of",
+                                                old("AUTHOR UNKNOWN", 1997)))
+        self.assertIsNone(I._hint_contradiction("care. Cochrane Database of Systematic Reviews 1998, Issue 1.",
+                                                old("Shepperd", 2000)))  # sor közepi részlet; Cochrane-változat éve
+        self.assertIsNotNone(I._hint_contradiction("Gamma G, Delta D. A trial.", old("Alpha", 2001)))
+        self.assertIsNotNone(I._hint_contradiction("de Vries A, Smit B. A trial.", old("de Jong", None)))
+
     def test_merge_updates_unknown_role(self):
         d = doc("no_structure")
         base = I.merge_into_review(skeleton("rv-pmid-99990400"), result("no_structure", "rv-pmid-99990400"))
