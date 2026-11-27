@@ -607,6 +607,18 @@ def _year(x):
     return y if 1800 <= y <= 2100 else None
 
 
+def _issns(bib):
+    """A ``bib`` ``issn`` és ``essn`` mezőinek ISSN-halmaza. A Crossref ``ISSN`` tömböt ad (nyomtatott +
+    elektronikus — a ``studies.json``-ban lista marad), a PubMed/OpenAlex/Scopus egy-egy szöveget: mindkét alakot
+    kezeljük (lista/tuple elemenként), az értékeket nem alakítjuk át."""
+    out = set()
+    for v in (bib.get("issn"), bib.get("essn")):
+        for x in (v if isinstance(v, (list, tuple)) else (v,)):
+            if x and not isinstance(x, (list, tuple, set, dict)):
+                out.add(x)
+    return out
+
+
 def compare_bib(a, b):
     """Két ``bib`` jellemzői: ``title_sim``, ``first_author_match`` (None, ha bármelyik ismeretlen),
     ``year_diff``, ``journal_match`` (ISSN vagy normalizált név; None, ha ismeretlen)."""
@@ -615,9 +627,8 @@ def compare_bib(a, b):
     fa, fb = norm_surname(a.get("first_author")), norm_surname(b.get("first_author"))
     ya, yb = _year(a.get("year")), _year(b.get("year"))
     ja, jb = journal_key(a.get("journal")), journal_key(b.get("journal"))
-    issn_a = set(x for x in (a.get("issn"), a.get("essn")) if x)
-    issn_b = set(x for x in (b.get("issn"), b.get("essn")) if x)
-    if issn_a and issn_b:
+    issn_a, issn_b = _issns(a), _issns(b)
+    if issn_a and issn_b:  # több ISSN esetén: van-e közös elem
         jm = bool(issn_a & issn_b) or (bool(ja) and ja == jb)
     elif ja and jb:
         jm = ja == jb or (len(ja) >= 4 and len(jb) >= 4 and (ja.startswith(jb) or jb.startswith(ja)))
