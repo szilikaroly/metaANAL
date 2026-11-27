@@ -346,21 +346,71 @@ def run_extract(project_dir, review_ids=None, strategy="auto", pdf=None, offline
     code = 3 if down else (4 if n_prop else 0)
     run.finish("done" if not down else "partial", exit_code=code,
                stats={"reviews": len(results), "candidates": sum(r["n_candidates"] for r in results)})
+    agent_hint = ("show-text --review %s --pdf <ugyanaz a PDF> → agent-classify import --review %s --pdf <ugyanaz a "
+                  "PDF>" % (ids[0], ids[0])) if strategy == "pdf" else "show-text → agent-classify import"
     return {"ok": True, "reviews": results, "warnings": warnings,
             "pending": [{"checkpoint": "EP2", "n": n_prop}] if n_prop else [], "exit_code": code,
             "run_id": run.run_id,
             "next": ("list {p} candidates --status proposed   (majd confirm/exclude --target rv-…#c…; ágens: "
-                     "show-text → agent-classify import)" if n_prop else "resolve {p}").replace("{p}", project_dir)}
+                     "%s)" % agent_hint if n_prop else "resolve {p}").replace("{p}", project_dir)}
 
 
 # ---------------------------------------------------------------------------------------------
 # show-text és ágens-osztályozás (6.2)
 # ---------------------------------------------------------------------------------------------
 
-def _load_doc(project_dir, rid, http=None, offline=False, env=None, clients=None):
+def _user_pdf_pages(rv, rid, pdf):
+    """A felhasználó PDF-jének oldalai PONTOSAN úgy, ahogy az ``extract --strategy pdf`` olvasta (``kb.pdf_pages``,
+    ``[(oldalszám, szöveg)]``) + a konténer-címke. A PDF útja nincs tárolva (csak a hash-e, 6.3), ezért a
+    felhasználó adja meg újra; a hash-nek egyeznie kell a rögzítettel, különben más szövegre futna az
+    idézet-ellenőrzés (H004)."""
+    sha_stored = (rv.get("fulltext") or {}).get("user_pdf_sha256")
+    if not sha_stored:
+        raise ExtractError("%s: ehhez az áttekintéshez még nincs rögzített saját PDF. Előbb: extract <projekt> "
+                           "--review %s --strategy pdf --pdf <fájl>; utána a show-text és az agent-classify import "
+                           "ugyanazzal a --pdf <fájl> kapcsolóval." % (rid, rid),
+                           "%s: no user PDF is recorded for this review. First run extract --review %s --strategy "
+                           "pdf --pdf <file>, then show-text / agent-classify import with the same --pdf <file>."
+                           % (rid, rid), code="HH_PDF_NOT_EXTRACTED")
+    try:
+        sha = pdf_sha256(pdf)
+    except (OSError, IOError) as exc:
+        raise ExtractError("%s: a PDF nem olvasható (%s): %s" % (rid, pdf, exc),
+                           "%s: cannot read the PDF (%s): %s" % (rid, pdf, exc), code="HH_PDF_UNREADABLE")
+    if sha != sha_stored:
+        raise ExtractError("%s: ez nem ugyanaz a PDF, amelyből az extract dolgozott (sha256 %s… ≠ rögzített %s…). "
+                           "Add meg az eredeti fájlt, vagy futtasd újra: extract <projekt> --review %s --strategy pdf "
+                           "--pdf <fájl>." % (rid, sha[:12], sha_stored[:12], rid),
+                           "%s: not the PDF the extract used (sha256 %s… ≠ recorded %s…). Pass the original file or "
+                           "re-run extract --strategy pdf --pdf <file>." % (rid, sha[:12], sha_stored[:12]),
+                           code="HH_PDF_MISMATCH")
+    from .. import kb
+    try:
+        pages = kb.pdf_pages(pdf)
+    except kb.KBError as exc:
+        raise ExtractError("%s: %s" % (rid, exc), code="HH_PDF_UNREADABLE")
+    return list(enumerate(pages, 1)), "user-pdf:%s" % sha[:12]
+
+
+def _load_doc(project_dir, rid, http=None, offline=False, env=None, clients=None, pdf=None):
+    """A forrásszöveg az ágensnek / az idézet-ellenőrzéshez. Visszaad: (forrás, út, konténer) — a forrás JATS-nál
+    a ``jats.parse()`` dokumentuma, saját PDF-nél ``[(oldalszám, szöveg)]`` (ugyanaz, amit az extract olvasott).
+    Saját PDF-es áttekintésnél (``fulltext.route == user_pdf``) nincs hálózat és nincs JATS-próba."""
     from . import jats
     rv = S.load_review(project_dir, rid)
     ids = rv.get("ids") or {}
+    route_rec = (rv.get("fulltext") or {}).get("route")
+    sha_stored = (rv.get("fulltext") or {}).get("user_pdf_sha256")
+    if pdf or route_rec == "user_pdf":
+        if not pdf:
+            raise ExtractError("%s: ennek az áttekintésnek a szövege a saját PDF-edből jön (sha256 %s…), a PDF útját "
+                               "a program nem tárolja. Add meg ugyanazt a fájlt: --pdf <fájl> (show-text és "
+                               "agent-classify import is)." % (rid, (sha_stored or "?")[:12]),
+                               "%s: this review's text comes from your own PDF (sha256 %s…); its path is not stored. "
+                               "Pass the same file: --pdf <file>." % (rid, (sha_stored or "?")[:12]),
+                               code="HH_PDF_REQUIRED")
+        pages, container = _user_pdf_pages(rv, rid, pdf)
+        return pages, "user_pdf", container
     if http is None and clients is None:
         from . import net
         http = net.HttpClient(cache_dir=S.path(project_dir, "cache", "http"), offline=offline, env=env)
@@ -369,16 +419,48 @@ def _load_doc(project_dir, rid, http=None, offline=False, env=None, clients=None
     cl = _Clients(http, cfg, env, clients)
     xml, route, _lic, pmcid = _fetch_jats(dict(rv), dict(ids), cl, S.utc_now())
     if not xml:
-        raise ExtractError("%s: nincs letölthető teljes szöveg (JATS) — az ágens-osztályozáshoz a felhasználó PDF-je "
-                           "kell (extract --strategy pdf), vagy kézi döntés az EP2-ben." % rid,
-                           "%s: no downloadable full text (JATS)." % rid, code="HH_NO_FULLTEXT")
-    return jats.parse(xml, container=pmcid), route
+        raise ExtractError("%s: nincs letölthető teljes szöveg (JATS). Az ágens-osztályozáshoz a saját PDF-ed kell: "
+                           "extract <projekt> --review %s --strategy pdf --pdf <fájl>, majd show-text és "
+                           "agent-classify import ugyanazzal a --pdf <fájl> kapcsolóval — vagy kézi döntés az EP2-ben."
+                           % (rid, rid),
+                           "%s: no downloadable full text (JATS). For agent classification use your own PDF: extract "
+                           "--strategy pdf --pdf <file>, then show-text / agent-classify import with the same --pdf "
+                           "<file> — or decide manually in EP2." % rid, code="HH_NO_FULLTEXT")
+    return jats.parse(xml, container=pmcid), route, pmcid
+
+
+def _pdf_plain_text(pages, max_chars=None):
+    """A saját PDF teljes szövege oldaljelzőkkel. A ``--part`` szűrés PDF-nél nem érhető el: a szakaszhatárok a
+    kinyert szövegben bizonytalanok, és a ``cited_as``-hoz a hivatkozásjegyzék is kell."""
+    out = []
+    for page, text in pages:
+        text = (text or "").strip()
+        if text:
+            out.append("--- [PDF p. %d] ---\n%s" % (page, text))
+    s = "\n\n".join(out)
+    if max_chars is not None and len(s) > max_chars:
+        s = s[:max_chars]
+    return s
 
 
 def show_text(project_dir, review_id, parts=SHOW_TEXT_PARTS, max_chars=None, http=None, offline=False, env=None,
-              clients=None):
-    """A teljes szöveg kért részei az ágensnek — CSAK a kimenetre, fájlba nem ment (N4)."""
-    doc, route = _load_doc(project_dir, review_id, http=http, offline=offline, env=env, clients=clients)
+              clients=None, pdf=None):
+    """A teljes szöveg kért részei az ágensnek — CSAK a kimenetre, fájlba nem ment (N4). Saját PDF-es áttekintésnél
+    (``pdf``) a teljes PDF-szöveg oldalanként, ugyanabból a kinyerésből, amelyen az import az idézetet ellenőrzi."""
+    doc, route, _container = _load_doc(project_dir, review_id, http=http, offline=offline, env=env, clients=clients,
+                                       pdf=pdf)
+    if route == "user_pdf":
+        text = _pdf_plain_text(doc, max_chars=max_chars)
+        return {"ok": True, "review_id": review_id, "route": route, "parts": ["all"], "text": text,
+                "n_chars": len(text),
+                "note": _expl("Saját PDF: a teljes szöveg oldalanként (a --part szűrés PDF-nél nem érhető el). Csak "
+                              "megjelenítésre; ne mentsd fájlba (N4). Idézz szó szerint (≤ 300 karakter, oldaljelző "
+                              "nélkül); a cited_as a hivatkozásjegyzék szó szerinti részlete; a már meglévő jelöltre "
+                              "a cand_hint (pl. c0001) utal; azonosítót ne írj.",
+                              "Own PDF: full text by page (--part is not available for PDFs). Display only; do not "
+                              "save (N4). Quote verbatim (without the page marker); cited_as is a verbatim fragment "
+                              "of the reference list; cand_hint (e.g. c0001) points to an existing candidate; no "
+                              "identifiers.")}
     parts = tuple(p.strip() for p in (parts or SHOW_TEXT_PARTS) if p and p.strip())
     text = doc.plain_text(parts, max_chars=max_chars)
     return {"ok": True, "review_id": review_id, "route": route, "parts": list(parts), "text": text,
@@ -388,21 +470,25 @@ def show_text(project_dir, review_id, parts=SHOW_TEXT_PARTS, max_chars=None, htt
 
 
 def import_agent_classification(project_dir, review_id, file_path, http=None, offline=False, env=None,
-                                clients=None):
+                                clients=None, pdf=None):
     """``agent_classification/<id>.json`` beolvasása: az idézeteket a program a saját szövegében ellenőrzi (H004),
-    azonosítót nem vesz át; minden tétel ``low``/``proposed`` (EP2)."""
+    azonosítót nem vesz át; minden tétel ``low``/``proposed`` (EP2). Saját PDF-nél (``pdf``) a szöveg ugyanabból a
+    kinyerésből jön, mint az ``extract --strategy pdf``-nél; a tétel ``cand_hint``-je a meglévő jelöltre illeszt
+    (mint JATS-nál a ``ref_key``), így nem keletkezik második jelölt ugyanarra a hivatkozásra."""
     from . import included
     try:
         with open(file_path, encoding="utf-8-sig") as fh:
             agent_doc = json.load(fh)
     except (OSError, IOError, ValueError) as exc:
         raise ExtractError("Az ágens-fájl nem olvasható vagy nem JSON (%s): %s" % (file_path, exc))
-    doc, _route = _load_doc(project_dir, review_id, http=http, offline=offline, env=env, clients=clients)
+    doc, _route, container = _load_doc(project_dir, review_id, http=http, offline=offline, env=env, clients=clients,
+                                       pdf=pdf)
+    rv = S.load_review(project_dir, review_id)
     try:
-        res = included.candidates_from_agent_classification(doc, agent_doc, review_id)
+        res = included.candidates_from_agent_classification(doc, agent_doc, review_id, container=container,
+                                                            existing=rv.get("candidates") or [])
     except ValueError as exc:
         raise ExtractError(str(exc))
-    rv = S.load_review(project_dir, review_id)
     rv = included.merge_into_review(rv, res)
     S.save_review(project_dir, rv)
     rejected = res.get("rejected") or []

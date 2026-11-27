@@ -24,6 +24,9 @@ Lefedett hibamódok (a jelentés D-számai):
 - D12 alap gépi szűrési kritériumok (init után 0 javaslat volt);
 - D13 lezárás API-val meg nem erősített azonosítóval (H003) + emberi „nincs azonosító" nyilatkozat;
 - D14 ``verify`` IndexError, ha a találatnak nincs javasolt parancsa; hiányzó TERV-parancsok (cli.build_parser).
+- D15 saját PDF (``extract --strategy pdf``) után a ``show-text`` és az ``agent-classify import`` csak JATS-ot
+      próbált (HH_NO_FULLTEXT, ellentmondásos tanáccsal) → ``--pdf`` (hash-ellenőrzéssel, ugyanazzal a PDF-olvasóval);
+      a ``cand_hint`` a meglévő API-jelöltre illeszt (nincs EP2-duplikátum). (Élő próba: HaH, 2026-11-27.)
 """
 import io
 import json
@@ -31,8 +34,10 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 from _helpers import ROOT  # noqa: F401  (a sys.path beállítása)
+from metaelemzes import kb
 from metaelemzes.headhunter import (checks, cli, dedup, extract as X, facade, finder, included, merge as M, net,
                                     report, resolve, sources as srcreg, state as S)
 from metaelemzes.headhunter.__main__ import main as cli_main
@@ -288,6 +293,189 @@ class TestExtractChainFakes(_Env):
         S.save_review(proj, _review_doc("rv-pmid-99999902", "99999902", "Second", "Rev B", 2001))
         with self.assertRaises(X.ExtractError):
             X.run_extract(proj, strategy="pdf", pdf="x.pdf", clients={})
+
+
+# =============================================================================================
+# D15 — saját PDF: show-text és agent-classify import (--pdf, hash, cand_hint)
+# =============================================================================================
+
+def _minimal_pdf(pages):
+    """Minimális, szabványos PDF (Helvetica, soronként egy szövegsor) — a tesztkészletben nincs PDF-fixture."""
+    objs = [(1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+            (3, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")]
+    kids = []
+    for i, lines in enumerate(pages):
+        pnum, cnum = 4 + 2 * i, 5 + 2 * i
+        kids.append(b"%d 0 R" % pnum)
+        ops = [b"BT /F1 11 Tf"]
+        for j, ln in enumerate(lines):
+            esc = ln.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)").encode("latin-1")
+            ops.append(b"1 0 0 1 50 %d Tm (%s) Tj" % (750 - 16 * j, esc))
+        ops.append(b"ET")
+        stream = b"\n".join(ops)
+        objs.append((pnum, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R "
+                           b">> >> /Contents %d 0 R >>" % cnum))
+        objs.append((cnum, b"<< /Length %d >>\nstream\n%s\nendstream" % (len(stream), stream)))
+    objs.append((2, b"<< /Type /Pages /Kids [%s] /Count %d >>" % (b" ".join(kids), len(pages))))
+    objs.sort()
+    out = bytearray(b"%PDF-1.4\n")
+    offs = []
+    for num, body in objs:
+        offs.append(len(out))
+        out += b"%d 0 obj\n%s\nendobj\n" % (num, body)
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    for o in offs:
+        out += b"%010d 00000 n \n" % o
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    return bytes(out)
+
+
+def _has_pdf_reader():
+    try:
+        import pypdf  # noqa: F401
+        return True
+    except ImportError:
+        return shutil.which("pdftotext") is not None
+
+
+class TestUserPdfShowTextAndImport(_Env):
+    """D15: a felhasználó PDF-jéből dolgozó áttekintésnél a show-text és az agent-classify import ugyanazt a
+    szöveget kapja, mint az ``extract --strategy pdf`` (kb.pdf_pages), hash-ellenőrzéssel; a ``cand_hint`` a meglévő
+    API-jelöltet frissíti. A kb.pdf_pages helyettesítve (minden gépen fut); a valódi PDF-próba csak PDF-olvasóval."""
+
+    RID = "rv-pmid-99999901"
+    PAGES = ["Abstract\n\nWe included 2 randomised trials of hospital at home.\n",
+             "Results\n\nTwo trials met the inclusion criteria (refs 1, 2).\n\nReferences\n\n"
+             "1. Alpha A, Beta B. A trial of home care. J Test. 2001\n\n"
+             "2. Gamma G, Delta D. Early discharge study. J Test. 2003\n"]
+
+    class NoNet(object):
+        def __getattr__(self, name):
+            raise AssertionError("saját PDF-es áttekintésnél nincs JATS-/hálózati próba (%s)" % name)
+
+    def nonet(self):
+        return {"europepmc": self.NoNet(), "pubmed": self.NoNet()}
+
+    def _proj(self, pdf_bytes=b"%PDF-1.4\n% synthetic review\n"):
+        proj = os.path.join(self.tmp, "p")
+        os.makedirs(proj)
+        S.init_state(proj, "HaH", actor=None)
+        recs = [{"source": "MED", "id": "11111111", "authorString": "Alpha A, Beta B.",
+                 "title": "A trial of home care.", "journalAbbreviation": "J Test", "pubYear": "2001"},
+                {"source": "MED", "id": "22222222", "authorString": "Gamma G, Delta D.",
+                 "title": "Early discharge study.", "journalAbbreviation": "J Test", "pubYear": "2003"}]
+        rv = included.merge_into_review(_review_doc(self.RID, "99999901", "Synthetic HaH review", "Rev A", 2009),
+                                        included.candidates_from_reference_records(self.RID, recs, "europepmc", at=AT))
+        S.save_review(proj, rv)
+        pdf = os.path.join(self.tmp, "sajat review.pdf")
+        with open(pdf, "wb") as fh:
+            fh.write(pdf_bytes)
+        return proj, pdf
+
+    def _agent_file(self, proj, items):
+        fp = X.agent_file_path(proj, self.RID)
+        os.makedirs(os.path.dirname(fp), exist_ok=True)
+        with io.open(fp, "w", encoding="utf-8") as fh:
+            json.dump({"review_id": self.RID, "agent": "agent:ma-metaheadhunter", "created": AT, "items": items}, fh)
+        return fp
+
+    @staticmethod
+    def _line(text, needle):
+        return [l for l in text.splitlines() if needle in l][0].strip()
+
+    def test_d15_show_text_and_import_use_the_extracted_pdf_text(self):
+        proj, pdf = self._proj()
+        with mock.patch.object(kb, "pdf_pages", return_value=list(self.PAGES)) as pp:
+            X.run_extract(proj, review_ids=[self.RID], strategy="pdf", pdf=pdf, clients={})
+            sha = S.load_review(proj, self.RID)["fulltext"]["user_pdf_sha256"]
+            # --pdf nélkül: érthető hiba (a --pdf kapcsolót nevezi meg), JATS-/hálózati próba nélkül
+            for call in (lambda: X.show_text(proj, self.RID, clients=self.nonet()),
+                         lambda: X.import_agent_classification(proj, self.RID, self._agent_file(proj, []),
+                                                               clients=self.nonet())):
+                with self.assertRaises(X.ExtractError) as cm:
+                    call()
+                self.assertEqual(cm.exception.code, "HH_PDF_REQUIRED")
+                self.assertIn("--pdf", cm.exception.hu)
+                self.assertIn(sha[:12], cm.exception.hu)
+                self.assertNotIn("extract --strategy pdf)", cm.exception.hu)  # a régi, ellentmondásos tanács
+            out = X.show_text(proj, self.RID, pdf=pdf, clients=self.nonet())
+            self.assertEqual((out["route"], out["parts"]), ("user_pdf", ["all"]))
+            self.assertIn("--- [PDF p. 2] ---", out["text"])
+            self.assertIn("2. Gamma G, Delta D.", out["text"])  # a hivatkozásjegyzék is látszik (cited_as)
+            # oda-vissza: a show-text kimenetéből kimásolt idézet és cited_as átmegy az importon
+            quote = self._line(out["text"], "inclusion criteria")
+            cited = self._line(out["text"], "Alpha A")
+            fp = self._agent_file(proj, [{"cand_hint": "c0001", "role": "included", "cited_as": cited,
+                                          "quote": quote, "locator": {"page": 2}}])
+            res = X.import_agent_classification(proj, self.RID, fp, pdf=pdf, clients=self.nonet())
+            self.assertEqual((res["imported"], res["rejected"], res["exit_code"]), (1, [], 4))
+            self.assertEqual([c.args[0] for c in pp.call_args_list], [pdf, pdf, pdf])  # ugyanaz a PDF-olvasó
+        rv = S.load_review(proj, self.RID)
+        self.assertEqual([(c["cand_id"], c["role_in_review"]) for c in rv["candidates"]],
+                         [("c0001", "included"), ("c0002", "unknown")])  # nincs második (agent:) jelölt
+        ev = [e for e in rv["evidence"] if e["strategy"] == "reflist_agent"]
+        self.assertEqual(ev[0]["locator"]["container"], "user-pdf:%s" % sha[:12])  # mint az extract-nál
+        self.assertIn(ev[0]["evidence_id"], rv["candidates"][0]["evidence_ids"])
+
+    def test_d15_pdf_hash_mismatch_and_not_extracted(self):
+        proj, pdf = self._proj()
+        with mock.patch.object(kb, "pdf_pages", return_value=list(self.PAGES)):
+            with self.assertRaises(X.ExtractError) as cm:  # még nincs extract --strategy pdf
+                X.show_text(proj, self.RID, pdf=pdf, clients=self.nonet())
+            self.assertEqual(cm.exception.code, "HH_PDF_NOT_EXTRACTED")
+            self.assertIn("extract", cm.exception.hu)
+            X.run_extract(proj, review_ids=[self.RID], strategy="pdf", pdf=pdf, clients={})
+            other = os.path.join(self.tmp, "masik.pdf")
+            with open(other, "wb") as fh:
+                fh.write(b"%PDF-1.4\n% another file\n")
+            with self.assertRaises(X.ExtractError) as cm:
+                X.import_agent_classification(proj, self.RID, self._agent_file(proj, []), pdf=other,
+                                              clients=self.nonet())
+            self.assertEqual(cm.exception.code, "HH_PDF_MISMATCH")
+            stored = S.load_review(proj, self.RID)["fulltext"]["user_pdf_sha256"]
+            self.assertIn(stored[:12], cm.exception.hu)
+            self.assertIn(X.pdf_sha256(other)[:12], cm.exception.hu)
+
+    def test_d15_cli_and_facade_pdf_flag(self):
+        proj, pdf = self._proj()
+        with mock.patch.object(kb, "pdf_pages", return_value=list(self.PAGES)):
+            rc, env = self.run_cli("extract", proj, "--review", self.RID, "--pdf", pdf, "--offline")
+            self.assertEqual(rc, 4, env)
+            self.assertIn("--pdf", env["next"])
+            rc, env = self.run_cli("show-text", proj, "--review", self.RID, "--offline")
+            self.assertEqual(rc, 2, env)
+            self.assertIn("--pdf", env["errors"][0]["hu"])
+            rc, env = self.run_cli("show-text", proj, "--review", self.RID, "--pdf", pdf, "--offline")
+            self.assertEqual(rc, 0, env)
+            self.assertEqual(env["data"]["route"], "user_pdf")
+            self.assertIn("--pdf", env["next"])
+            self._agent_file(proj, [{"cand_hint": "c0002", "role": "excluded", "cited_as": "2. Gamma G, Delta D.",
+                                     "quote": "Two trials met the inclusion criteria (refs 1, 2)."}])
+            rc, env = self.run_cli("agent-classify", "import", proj, "--review", self.RID, "--pdf", pdf, "--offline")
+            self.assertEqual(rc, 4, env)
+            self.assertEqual((env["data"]["imported"], env["data"]["rejected"]), (1, []))
+            env = facade.show_text(proj, self.RID, pdf=pdf)
+            self.assertEqual(env["exit_code"], 0, env)
+        rv = S.load_review(proj, self.RID)
+        self.assertEqual([c["role_in_review"] for c in rv["candidates"]], ["unknown", "excluded"])
+
+    @unittest.skipUnless(_has_pdf_reader(), "nincs PDF-olvasó (pypdf vagy pdftotext)")
+    def test_d15_real_pdf_round_trip(self):
+        proj, pdf = self._proj(_minimal_pdf([
+            ["Abstract", "We included 2 randomised trials of hospital at home."],
+            ["Results", "Two trials met the inclusion criteria (refs 1, 2).", "References",
+             "1. Alpha A, Beta B. A trial of home care. J Test. 2001",
+             "2. Gamma G, Delta D. Early discharge study. J Test. 2003"]]))
+        X.run_extract(proj, review_ids=[self.RID], strategy="pdf", pdf=pdf, clients={})
+        out = X.show_text(proj, self.RID, pdf=pdf, clients=self.nonet())
+        quote = self._line(out["text"], "inclusion criteria")
+        cited = self._line(out["text"], "Gamma G")
+        fp = self._agent_file(proj, [{"cand_hint": "c0002", "role": "included", "cited_as": cited, "quote": quote}])
+        res = X.import_agent_classification(proj, self.RID, fp, pdf=pdf, clients=self.nonet())
+        self.assertEqual((res["imported"], res["rejected"]), (1, []))
+        rv = S.load_review(proj, self.RID)
+        self.assertEqual([c["role_in_review"] for c in rv["candidates"]], ["unknown", "included"])
 
 
 # =============================================================================================

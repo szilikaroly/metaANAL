@@ -586,6 +586,10 @@ EP2-ben emberi megerősítés kell (tömegesen is, a felület egy-egy áttekint�
 `extract <projekt> --review <id> --pdf <út>`: szöveg a `metaelemzes.kb` stdlib PDF-kinyerőjével (csak olvasó
 import), oldalszámmal, memóriában; az a2/a4 szabályok szövegre alkalmazva + szükség esetén ágens-osztályozás. A
 bizonyíték lokátora `page` + idézet; a PDF-ből csak `user_pdf_sha256` tárolódik. A PDF nem kerül a projektbe.
+Az ágens-osztályozáshoz a `show-text` és az `agent-classify import` ugyanazt a fájlt kapja: `--pdf <út>` (a
+hash-nek egyeznie kell; a szöveg ugyanazzal a kinyerővel készül, így a H004-ellenőrzés ugyanarra a szövegre
+fut). A tétel `cand_hint` mezője (`cand_id`) a meglévő jelöltre illeszt — a JATS `ref_key` megfelelője —, így
+az API-irodalomjegyzékből már meglévő jelölt frissül, nem keletkezik második.
 
 ### 6.4 Teljességi ellenőrzés és EP2
 
@@ -870,8 +874,8 @@ kapcsolók: `--json` (boríték: `{"ok", "data", "warnings": [{code, hu, en}], "
 | `reviews <projekt>` | áttekintés-jelöltek rangsorral és jelzésekkel |
 | `select-reviews <projekt> --include id,… --exclude id,… --reason … --actor …` | EP1 |
 | `extract <projekt> [--review id] [--strategy auto\|jats\|reflist\|pdf] [--pdf út]` | L3 |
-| `show-text <projekt> --review id --part methods,results,tables` | szöveg az ágensnek (nem ment) |
-| `agent-classify import <projekt> --review id --file f.json` | ágens-javaslatok ellenőrzött beolvasása |
+| `show-text <projekt> --review id --part methods,results,tables [--pdf út]` | szöveg az ágensnek (nem ment) |
+| `agent-classify import <projekt> --review id --file f.json [--pdf út]` | ágens-javaslatok ellenőrzött beolvasása |
 | `resolve <projekt>` | L4 |
 | `dedupe <projekt>` | L5 |
 | `proposals <projekt> [--kind …] [--status pending]` | javaslatok listája |

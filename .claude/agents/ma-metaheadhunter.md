@@ -205,6 +205,14 @@ ne használj `agent:` szereplőt döntéshez, és soha ne hagyj jóvá tömegese
    idézetet szó szerint visszakeresi (ha nincs meg: H004, a tétel elutasítva), minden azonosítót eldob, és minden
    tétel alacsony bizonyosságú javaslat lesz, amelyet a felhasználó erősít meg (EP2). Elutasított idézetet ne
    „javíts” kitalált szöveggel: másold ki pontosan, vagy hagyd ki a tételt.
+5. **Saját PDF-es áttekintés** (`extract --strategy pdf --pdf <út>` után): a program a PDF útját nem tárolja, csak a
+   hash-ét, ezért a `show-text` és az `agent-classify import` is kapja meg **ugyanazt** a fájlt: `--pdf <út>` (más
+   fájlnál hash-eltérés, hiba). A `show-text` ilyenkor a teljes PDF-szöveget adja oldalanként (`--part` nem
+   érvényes). `ref_key` helyett: `cited_as` = a hivatkozásjegyzék szó szerinti részlete, és ha a hivatkozás már
+   jelölt (pl. az API-irodalomjegyzékből), `cand_hint` = annak `cand_id`-je (`list <mappa> candidates --review
+   <review_id>`) — így a meglévő jelölt frissül, nem keletkezik duplikátum. Ismeretlen `cand_hint`
+   (`unknown_cand_hint`) vagy a `cited_as` első szerzőjének ellentmondó jelölt (`cand_hint_mismatch`)
+   elutasítva.
 
 ## Teljes szöveg MCP-ből (ha a program nem éri el)
 

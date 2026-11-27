@@ -2382,11 +2382,45 @@ def extract_counts_from_text(pages, review_id, at=None, actor=TOOL_ACTOR, contai
 
 
 def _agent_reject(rejected, i, item, code, hu, en):
-    rejected.append({"index": i, "ref_key": item.get("ref_key") if isinstance(item, dict) else None,
-                     "code": code, "hu": hu, "en": en})
+    r = {"index": i, "ref_key": item.get("ref_key") if isinstance(item, dict) else None,
+         "code": code, "hu": hu, "en": en}
+    if isinstance(item, dict) and item.get("cand_hint") is not None:
+        r["cand_hint"] = item.get("cand_hint")
+    rejected.append(r)
 
 
-def candidates_from_agent_classification(source, agent_doc, review_id=None, at=None, container=None):
+def _surname_compatible(a, b):
+    """Két első-szerző alak összeegyeztethető-e (nem pozitív ellentmondás)? Tűrt: helykitöltő vagy nem név jellegű
+    alak ('AUTHOR UNKNOWN'; 'care.' — a hivatkozás második sorából vett részlet), kezdőbetű-maradék ('Melin AL' ~
+    'Melin'), összetett vezetéknév ('Ricauda' ~ 'Aimonino Ricauda') és elírás ('Bautz-Holtert' ~ 'Bautz-Holter';
+    ugyanaz a 0,8-as küszöb, mint a táblázatsorok szerző-illesztésénél). A közös névelő önmagában NEM elég
+    ('de Vries' ≠ 'de Jong'). Élő próba: HaH, 2026-11-27."""
+    from .dedup import surname_display
+    da, db = surname_display(a), surname_display(b)
+    if not da or not db or not re.search(r"[A-Z]", da) or not re.search(r"[A-Z]", db):
+        return True
+    x, y = norm_name(da), norm_name(db)
+    if x == y or x.startswith(y) or y.startswith(x):
+        return True
+    tx, ty = set(norm_text(da).split()), set(norm_text(db).split())
+    if tx <= ty or ty <= tx:
+        return True
+    return difflib.SequenceMatcher(None, x, y).ratio() >= 0.8
+
+
+def _hint_contradiction(cited, old):
+    """A ``cand_hint`` által megjelölt meglévő jelölt ellentmond-e a ``cited_as`` szövegnek? Csak pozitív
+    ellentmondás számít: egészen más első szerző. Az évet nem vetjük össze: az API-év eltérhet a nyomtatottól
+    (Cochrane-változat: '1998, Issue 1' ↔ 2000; OpenAlex digitalizálási év, D9). Visszaad: (hu, en) vagy None."""
+    oc = old.get("cited_as") or {}
+    fa = _jats.first_author_from_text(cited)
+    ofa = oc.get("first_author") or _jats.first_author_from_text(oc.get("text"))
+    if fa and ofa and not _surname_compatible(fa, ofa):
+        return ("első szerző: %s ≠ %s" % (fa, ofa), "first author: %s ≠ %s" % (fa, ofa))
+    return None
+
+
+def candidates_from_agent_classification(source, agent_doc, review_id=None, at=None, container=None, existing=None):
     """Az ``agent_classification/<review_id>.json`` (6.2) importja jelöltekké — szigorú ellenőrzéssel.
 
     ``source``: a ``jats.parse()`` dokumentuma, vagy sima szöveg (str / [(oldal, szöveg)]) — ugyanaz, amit az ágens
@@ -2399,6 +2433,12 @@ def candidates_from_agent_classification(source, agent_doc, review_id=None, at=N
        jönnek (``source: review``, L4-ben API-val megerősítendők); sima szövegnél a ``cited_as`` szövegnek is szó
        szerint meg kell lennie a forrásban;
     3. minden tétel ``confidence: low``, ``status: proposed``, ``needs_review: true`` (EP2).
+
+    Sima szövegnél (saját PDF) a tétel ``cand_hint`` mezője (pl. ``"c0001"``) a review MEGLÉVŐ jelöltjére
+    (``existing``, pl. az API-irodalomjegyzékből) mutat — a JATS ``ref_key`` megfelelője: a tétel annak a
+    jelöltnek az ``extract_key``-ét kapja, így a beillesztés (``merge_into_review``) a meglévőt frissíti, nem hoz
+    létre másodikat. Ismeretlen ``cand_hint`` → ``unknown_cand_hint``; ha a ``cited_as`` első szerzője
+    ellentmond a jelöltnek → ``cand_hint_mismatch``. ``cand_hint`` nélkül új ``agent:`` jelölt keletkezik.
 
     Visszaad: az ``extract_included`` alakja + ``rejected`` [{index, ref_key, code, hu, en}] + ``dropped``
     [{index, fields}]."""
@@ -2419,6 +2459,8 @@ def candidates_from_agent_classification(source, agent_doc, review_id=None, at=N
     b = _Builder(doc, rid, at, actor)
     if container is not None:
         b.container = container
+    by_cid = dict((c.get("cand_id"), c) for c in existing or () if isinstance(c, dict) and c.get("cand_id") and
+                  c.get("extract_key"))
     rejected, dropped = [], []
     items = agent_doc.get("items")
     if not isinstance(items, list):
@@ -2492,6 +2534,31 @@ def candidates_from_agent_classification(source, agent_doc, review_id=None, at=N
                 _agent_reject(rejected, i, item, "H004",
                               "A hivatkozás szövege (cited_as) nem található szó szerint a forrásban (H004).",
                               "The cited_as text is not found verbatim in the source (H004).")
+                continue
+            hint = item.get("cand_hint")
+            if hint is not None:
+                # a meglévő jelölt (pl. API-irodalomjegyzék) besorolása — mint JATS-nál a ref_key: ugyanaz a kulcs,
+                # a merge a meglévőt frissíti (nincs második jelölt ugyanarra a hivatkozásra)
+                old = by_cid.get(hint) if isinstance(hint, str) else None
+                if old is None:
+                    _agent_reject(rejected, i, item, "unknown_cand_hint",
+                                  "A cand_hint (%r) nem meglévő jelölt ebben az áttekintésben." % (hint,),
+                                  "cand_hint %r is not an existing candidate of this review." % (hint,))
+                    continue
+                why = _hint_contradiction(cited, old)
+                if why:
+                    _agent_reject(rejected, i, item, "cand_hint_mismatch",
+                                  "A cand_hint (%s) más hivatkozásra mutat, mint a cited_as (%s)." % (hint, why[0]),
+                                  "cand_hint %s points to a different reference than cited_as (%s)." % (hint, why[1]))
+                    continue
+                ckey = old["extract_key"]
+                cand = b.get(ckey)
+                if cand is None:
+                    cand = b.add(ckey, _new_cand(copy.deepcopy(old.get("cited_as") or {"text": cited}),
+                                                 old.get("study_label_in_review"), old.get("group_key"), {}, role,
+                                                 "low", "proposed", ref_id=old.get("ref_id")))
+                _reason(cand, "agent_classified")
+                b.attach(cand, b.ev("text", "reflist_agent", loc, quote, "low"))
                 continue
             ckey = "agent:%s" % norm_text(cited)[:80]
             cand = b.get(ckey)
